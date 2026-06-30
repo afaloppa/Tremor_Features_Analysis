@@ -1,55 +1,80 @@
-# Tremor Feature Analysis — Apple Watch tremor-vs-rest
+# Tremor Feature Analysis - tremor-vs-rest
 
-Turning lab-grade bilateral **essential-tremor** recordings into a windowed
-feature table for a **tremor-vs-rest classifier targeting the Apple Watch**, and
-characterising how *separable* and *repeatable* each candidate feature is.
+## Background & aim
 
-The pipeline reconstructs the watch's measurement conditions — 50 Hz
-`userAcceleration` in *g*, the quantity Apple's CoreMotion exposes on-device —
-from accelerometer data recorded under deep-brain-stimulation (DBS) conditions at
-Oxford, so a model trained here is expected to transfer to the watch.
+**Essential tremor** is a common movement disorder whose hallmark is an
+involuntary, roughly rhythmic shaking of the hands at about **4–12 Hz**. This
+project works with **wrist-worn accelerometer recordings** of that shaking and
+asks a simple question: *which numerical descriptions ("features") of the signal
+are reliable enough to be trusted as tremor measurements?*
 
-> Raw recordings are from **He et al., 2025 (Movement Disorders)**. They are
-> reference data and are **not** included in this repository (see
-> [Data](#data) below).
+**The dataset.** Bilateral (both-wrist) accelerometer recordings from people with
+essential tremor, collected at Oxford under deep-brain-stimulation (DBS)
+conditions (He et al., 2025, *Movement Disorders*). During each session the
+participant alternates between **posture-holding blocks**, where tremor is
+present, and **quiet periods** at rest. We use the DBS-OFF posture recordings
+(`Posture_off.mat`); the lab sensor samples very fast (2048 or 4096 Hz) in raw
+units. After cleaning, **7 participants** with complete three-axis data enter the
+analysis. The raw data is not redistributed here (see [Data](#data)).
 
----
+**The aim.** From each recording we extract a set of short-window **features**
+(summary numbers describing the movement) and then **measure how repeatable each
+feature is** — i.e. whether it gives a stable, characteristic value for a given
+person across repeated measurements, rather than jumping around randomly. A
+repeatable feature is a candidate *biomarker*; an unrepeatable one is mostly
+noise. As a secondary check we also test which features **separate tremor from
+rest**.
 
-## TL;DR — what the analysis shows
+Throughout, the signal is processed to mimic an **Apple Watch** (50 Hz
+`userAcceleration`, the motion-only signal Apple's CoreMotion exposes), so that
+features which look good here could be computed on a real wearable.
 
-- **Amplitude features show the clearest group separation, but they are
-  unreliable.** On a rank test of per-participant means (Mann-Whitney U), the
-  per-axis and magnitude **RMS / std** features separate rest from tremor
-  (`z_rms` p=0.007, `x_rms`/`y_rms`/`mag_rms`/`mag_std` p<0.05), because
-  acceleration amplitude rises consistently with tremor in every participant.
-  Yet in the repeatability analysis these same features have **poor ICC and
-  MDE > 100 %**, and they are scale-dependent — so they do not transfer cleanly
-  to the watch.
-- **Band-ratio / frequency features are the most repeatable and transferable,
-  and only just miss separation.** They are **scale-invariant**, reach
-  **good→excellent ICC** with **MDE ≤ 25 %**, and trend toward separating the
-  conditions (`mag_band_ratio` p=0.053) without quite clearing α=0.05 at this
-  sample size.
-- **Caveat:** with only **N = 7 participants** *nothing* survives Benjamini–
-  Hochberg correction across the 17 features — treat all p-values as a
-  feature-screening signal, not confirmatory.
-- **Net recommendation:** a robust on-watch classifier likely **combines a
-  repeatable, scale-invariant band-ratio feature with an amplitude feature**,
-  validated on more participants.
+## The features, intuitively
 
----
+Each short window of signal is reduced to **17 features** that fall into four
+intuitive groups. (Exact definitions live in `code/prepare_data.py`.)
 
-## Pipeline at a glance
+| What it captures | Features | A high value means… | Survives calibration? |
+|---|---|---|---|
+| **How tremor-like the rhythm is** — share of energy in the 4–12 Hz tremor band | `mag_band_ratio`, `x/y/z_band_ratio`, `max_/mean_axis_band_ratio` | most of the shaking sits in the tremor frequency band | ✅ scale-invariant |
+| **How fast it shakes** — the dominant rhythm | `mag_dom_freq`, `mag_spec_centroid` | faster oscillation / higher centre-of-energy frequency | ✅ scale-invariant |
+| **How clean vs noisy the rhythm is** | `mag_spec_entropy`, `mag_zcr` | *entropy:* more disordered/broadband; *zcr:* more sign-flips per second | ✅ scale-invariant |
+| **How big the movement is** — raw amplitude / energy | `mag_rms`, `mag_std`, `x/y/z_rms`, `mag_peak_power`, `mag_total_power` | larger, more energetic motion | ⚠️ scale-dependent |
+
+"Magnitude" (`mag_*`) features use the combined motion `‖a‖ = √(x²+y²+z²)`, which
+is independent of how the watch is oriented; "per-axis" features keep the x/y/z
+directions. The **scale-invariant** groups don't depend on absolute amplitude, so
+they survive the approximate sensor-to-*g* calibration and transfer to the watch;
+the **scale-dependent** amplitude group carries real movement size but is
+sensitive to calibration — and, as the results show, far less repeatable.
+
+## How the features are extracted (pipeline)
+
+The raw lab signal is turned into watch-like windowed features in a few steps —
+in plain terms:
+
+1. **Calibrate to *g*.** Convert raw sensor counts into units of gravity (1 *g*),
+   using the constant pull of gravity as a known reference.
+2. **Keep only motion.** A high-pass filter (0.7 Hz) removes gravity and slow
+   tilting, leaving just the dynamic shaking — the same "user acceleration" an
+   Apple Watch reports.
+3. **Downsample to 50 Hz** to match the watch's sampling rate.
+4. **Slice into 2 s windows**, stepping 1 s at a time (windows overlap by half) —
+   each window is a short snapshot of movement.
+5. **Label each window** `tremor` (it falls inside a posture-holding block) or
+   `rest` (a quiet period); windows straddling a block edge are dropped so the
+   labels stay clean.
+6. **Compute the 17 features** for every window.
 
 ```
-raw Posture_off.mat (2048/4096 Hz, lab ADC counts)
+raw Posture_off.mat (2048/4096 Hz, lab sensor units)
         │  prepare_data.py
         ▼
-calibrate ADC→g  →  high-pass (remove gravity)  →  resample to 50 Hz
+calibrate → g  →  high-pass (remove gravity)  →  resample to 50 Hz
         ▼
 2 s sliding windows (1 s step)  →  label {tremor | rest} from posture markers
         ▼
-spectral + time-domain features per window
+17 spectral + time-domain features per window
         ▼
    code/features.csv   ← committed, lets you rerun the analysis without raw data
         │
@@ -57,46 +82,11 @@ spectral + time-domain features per window
         └── repeatability*.py     → repeatability (mixed model: ICC, MDE)
 ```
 
-Processing is **per participant, per wrist** — left and right wrists are emitted
-as independent single-wrist samples because the watch has a single tri-axial
-accelerometer.
-
----
-
-## Feature dictionary
-
-Each 2 s window yields **17 features** (`code/prepare_data.py` →
-`window_features`). They fall into three families. "Magnitude" features are
-computed on the **vector magnitude** `‖a‖ = √(x²+y²+z²)`, which is
-orientation-independent (the watch can sit at any angle); "per-axis" features
-keep direction information; "cross-axis" features summarise the three axes.
-
-Two frequency bands drive all spectral features: the **tremor band 4–12 Hz**
-(essential tremor) and the **analysis band 1–24 Hz** (the full usable range at
-50 Hz). The **scale-invariant** features (ratios, frequencies, entropy) do not
-depend on absolute amplitude, so they tolerate the approximate ADC→g calibration
-and transfer to the watch; the **scale-dependent** ones (powers, rms, std) carry
-real amplitude but are sensitive to calibration and are the noisy, low-ICC group
-in the repeatability analysis.
-
-| Feature | Family | What it measures | Units / scale |
-|---|---|---|---|
-| `mag_band_ratio` | magnitude · spectral | Fraction of magnitude spectral power in the tremor band (4–12 Hz) vs the analysis band (1–24 Hz) — "how tremor-like the oscillation is". | ratio 0–1 · scale-invariant |
-| `mag_dom_freq` | magnitude · spectral | Frequency of the strongest spectral peak in 1–24 Hz — the dominant oscillation rate. | Hz · scale-invariant |
-| `mag_peak_power` | magnitude · spectral | Power of that strongest spectral bin — height of the dominant peak. | g² · scale-dependent |
-| `mag_total_power` | magnitude · spectral | Total spectral power summed over 1–24 Hz — overall oscillatory energy. | g² · scale-dependent |
-| `mag_spec_entropy` | magnitude · spectral | Normalised Shannon entropy of the spectrum — spectral flatness; **low** = one sharp peak (rhythmic tremor), **high** = broadband/noise. | 0–1 · scale-invariant |
-| `mag_spec_centroid` | magnitude · spectral | Power-weighted mean frequency — the spectrum's "centre of mass". | Hz · scale-invariant |
-| `mag_rms` | magnitude · time | Root-mean-square of the acceleration magnitude — overall movement intensity. | g · scale-dependent |
-| `mag_std` | magnitude · time | Standard deviation of the magnitude — variability of movement intensity. | g · scale-dependent |
-| `mag_zcr` | magnitude · time | Zero-crossing rate of the mean-removed magnitude — how often the signal flips sign; a rough frequency/jerkiness proxy. | rate 0–1 · scale-invariant |
-| `x_band_ratio`, `y_band_ratio`, `z_band_ratio` | per-axis · spectral | Tremor-band / analysis-band power ratio on each single axis — per-direction tremor-likeness. | ratio 0–1 · scale-invariant |
-| `x_rms`, `y_rms`, `z_rms` | per-axis · time | RMS amplitude of each axis — per-direction movement intensity. | g · scale-dependent |
-| `max_axis_band_ratio` | cross-axis | Largest of the three per-axis band ratios — the single axis most dominated by tremor (robust to how tremor projects onto the axes). | ratio 0–1 · scale-invariant |
-| `mean_axis_band_ratio` | cross-axis | Mean of the three per-axis band ratios — average tremor-likeness across directions. | ratio 0–1 · scale-invariant |
-
-Each row of `features.csv` is these 17 columns plus the metadata
-`participant`, `wrist`, `label`, `t_start` (window start time in seconds).
+Processing is **per participant, per wrist** — the left and right wrists are
+treated as independent single-wrist samples, because a watch has just one
+accelerometer on one wrist. Each row of `features.csv` is the 17 feature columns
+plus metadata (`participant`, `wrist`, `label`, `t_start` = window start time in
+seconds).
 
 ---
 
@@ -110,7 +100,7 @@ remove gravity/drift (yielding CoreMotion-style `userAcceleration`), and
 anti-alias resampled to **50 Hz**. A **2 s window** is then slid in **1 s steps**
 (50 % overlap); each window is labelled `tremor` (fully inside a posture-holding
 block), `rest` (outside every block plus a 3 s guard margin), or dropped. Per
-window we compute the **17 features** of the [feature dictionary](#feature-dictionary)
+window we compute the **17 features** described [above](#the-features-intuitively)
 — magnitude and per-axis spectral statistics over the 4–12 Hz tremor band and the
 1–24 Hz analysis band, plus time-domain rms/std/zero-crossing-rate. The result is
 `code/features.csv`, one row per window. See `code/prepare_data.py`.
@@ -359,3 +349,4 @@ Notes / known gotchas:
 - **Dataset** — He et al. (2025), *Movement Disorders* — bilateral essential-
   tremor recordings under DBS. See `Bilateral_tremor_data/Dataset_Description.txt`
   for the full provenance and variable spec.
+```
